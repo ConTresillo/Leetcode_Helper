@@ -1,5 +1,5 @@
-from state import StateDB
-from state_manager import (
+from core.state import StateDB, Attempt
+from core.state_manager import (
     StateManager,
     NoTopicSelectedError,
     InvalidPhaseError,
@@ -38,6 +38,8 @@ def run_phase1_tests():
 
     # -------------------------------
     banner("1. Topic selection")
+    manager.state.phase = "choose_topic"
+
     expect_ok(
         lambda: manager.select_topic("hashing"),
         "Select topic 'hashing'",
@@ -99,14 +101,31 @@ def run_phase1_tests():
     )
 
     # -------------------------------
-    banner("7. Complete topic")
+    banner("7. Completion requires reflection + attempts")
+
+    # Move to reflection
+    expect_ok(
+        lambda: manager.move_to_reflection(),
+        "Move to reflection phase",
+    )
+
+    # Add at least one attempt (required for completion)
+    topic = manager.require_topic_selected()
+    topic.attempts.append(
+        Attempt(
+            problem_id="LC-1",
+            code="print('test')",
+            notes="Test attempt",
+        )
+    )
+
     expect_ok(
         lambda: manager.complete_topic(),
         "Complete topic",
     )
 
     assert manager.state.current_topic is None
-    assert manager.state.phase == "choose_topic"
+    assert manager.state.phase == "completed"
     assert len(manager.state.completed_topics) == 1
 
     # -------------------------------

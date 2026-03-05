@@ -1,9 +1,9 @@
 from pathlib import Path
 import shutil
 
-from state_manager import StateManager
-from state import StateDB
-from persistence import save_state, load_state
+from core.state_manager import StateManager
+from core.state import StateDB
+from core.persistence import save_state, load_state
 
 
 TEST_DIR = Path("data")

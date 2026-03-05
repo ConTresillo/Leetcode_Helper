@@ -10,8 +10,8 @@ Covers:
 - validation failures
 """
 
-from structure import StructureBuilder, NodeMetadata
-from structure_validator import StructureValidator, StructureValidationError
+from structure.structure import StructureBuilder, NodeMetadata
+from structure.structure_validator import StructureValidator, StructureValidationError
 
 
 def banner(msg: str):

@@ -3,7 +3,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional
 
-from state import StateDB
+from core.state import StateDB
 
 
 class StatePersistenceError(Exception):

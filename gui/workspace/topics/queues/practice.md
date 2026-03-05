@@ -1,0 +1,10 @@
+- • Implementing a queue using a linked list
+- • Queue operations (enqueue, dequeue, peek, isEmpty)
+- • Queue with priority elements
+- • Implementing a stack using a queue
+- • Designing a job scheduler using a queue
+- • Implementing a queue using an array
+- • Queue with bounded capacity
+- • Implementing a queue with multiple producers and consumers
+- • Queue with timeout functionality
+- • Implementing a circular queue

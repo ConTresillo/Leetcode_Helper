@@ -1,9 +1,9 @@
 from pathlib import Path
 import shutil
 
-from structure import StructureBuilder
-from materialize import TreeMaterializer
-from structure_validator import StructureValidator, StructureValidationError
+from structure.structure import StructureBuilder
+from structure.materialize import TreeMaterializer
+from structure.structure_validator import StructureValidator, StructureValidationError
 
 
 TEST_ROOT = Path("phase3B_test_output")

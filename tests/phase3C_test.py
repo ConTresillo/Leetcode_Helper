@@ -1,7 +1,7 @@
 import pytest
 
-from structure import StructureNode, NodeMetadata
-from semantic_resolver import resolve_intent
+from structure.structure import StructureNode, NodeMetadata
+from structure.semantic_resolver import resolve_intent
 
 
 # =====================

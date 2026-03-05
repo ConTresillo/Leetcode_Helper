@@ -1,0 +1,2873 @@
+----- core\persistence.py -----
+import json
+from pathlib import Path
+from datetime import datetime
+from typing import Optional
+
+from core.state import StateDB
+
+
+class StatePersistenceError(Exception):
+    pass
+
+
+def save_state(state: StateDB, path: Path) -> None:
+    """
+    Persist StateDB to disk as JSON.
+    """
+    try:
+        state.last_updated = datetime.utcnow()
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as f:
+            json.dump(
+                state.model_dump(),
+                f,
+                indent=2,
+                default=str,  # datetime safety
+            )
+    except Exception as e:
+        raise StatePersistenceError(
+            f"Failed to save state: {e}"
+        ) from e
+
+
+def load_state(path: Path) -> Optional[StateDB]:
+    """
+    Load StateDB from disk.
+    Returns None if file does not exist.
+    """
+    if not path.exists():
+        return None
+
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        return StateDB.model_validate(data)
+    except Exception as e:
+        raise StatePersistenceError(
+            f"Failed to load state: {e}"
+        ) from e
+-----------------------
+
+----- core\state.py -----
+from typing import Optional, List, Dict, Literal
+from pydantic import BaseModel, Field
+from datetime import datetime
+
+# =====================
+# Type Aliases
+# =====================
+
+TopicID = str
+ProblemID = str
+
+Phase = Literal[
+    "init",
+    "choose_topic",
+    "lecture",
+    "practice",
+    "attempt",
+    "reflection",
+    "completed",
+]
+
+TopicStatus = Literal[
+    "not_started",
+    "in_progress",
+    "completed",
+]
+
+# =====================
+# Attempts
+# =====================
+
+class Attempt(BaseModel):
+    problem_id: ProblemID
+    code: str
+    notes: Optional[str] = None
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# =====================
+# Proposed (Ephemeral)
+# =====================
+
+class ProposedLecture(BaseModel):
+    content: str
+    generated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class ProposedPracticeSet(BaseModel):
+    problems: List[ProblemID]
+    generated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# =====================
+# Materialized (Durable)
+# =====================
+
+class Lecture(BaseModel):
+    content: str
+    approved_at: datetime
+
+
+class PracticeSet(BaseModel):
+    problems: List[ProblemID]
+    approved_at: datetime
+
+
+class ProgressSnapshot(BaseModel):
+    topic_id: TopicID
+    completed_at: datetime
+
+
+# =====================
+# Per-Topic State
+# =====================
+
+class TopicState(BaseModel):
+    """
+    Invariants enforced by StateManager:
+
+    - If status == "completed":
+        - lecture must not be None
+        - practice_set must not be None
+        - attempts must not be empty
+
+    - If status == "in_progress":
+        - phase must NOT be "choose_topic"
+    """
+
+    topic_id: TopicID
+
+    # lifecycle
+    status: TopicStatus = "not_started"
+
+    # lecture
+    lecture: Optional[Lecture] = None
+    proposed_lecture: Optional[ProposedLecture] = None
+
+    # practice
+    practice_set: Optional[PracticeSet] = None
+    proposed_practice: Optional[ProposedPracticeSet] = None
+
+    # attempts
+    attempts: List[Attempt] = Field(default_factory=list)
+
+
+# =====================
+# Global State (StateDB)
+# =====================
+
+class StateDB(BaseModel):
+    """
+    Global invariants (enforced by StateManager):
+
+    - If phase != "choose_topic":
+        - current_topic must not be None
+
+    - If phase == "choose_topic":
+        - current_topic must be None
+
+    - If phase == "completed":
+        - All topics must have status == "completed"
+    """
+
+    # navigation
+    current_topic: Optional[TopicID] = None
+    topic_order: List[TopicID] = Field(default_factory=list)
+    phase: Phase = "init"
+
+    # curriculum
+    topics: Dict[TopicID, TopicState] = Field(default_factory=dict)
+
+    # progress
+    completed_topics: List[ProgressSnapshot] = Field(default_factory=list)
+
+    # metadata
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    last_updated: datetime = Field(default_factory=datetime.utcnow)
+-----------------------
+
+----- core\state_manager.py -----
+# core/state_manager.py
+from datetime import datetime
+from typing import Optional, List
+from core.state import Attempt
+
+from core.state import (
+    StateDB,
+    TopicState,
+    TopicID,
+    ProposedLecture,
+    Lecture,
+    ProposedPracticeSet,
+    PracticeSet,
+    ProgressSnapshot,
+)
+
+# =====================
+# Custom State Errors
+# =====================
+
+class StateError(Exception):
+    pass
+
+
+class NoTopicSelectedError(StateError):
+    pass
+
+
+class InvalidPhaseError(StateError):
+    pass
+
+
+class MissingProposalError(StateError):
+    pass
+
+
+class CompletionNotAllowedError(StateError):
+    pass
+
+
+# =====================
+# State Manager
+# =====================
+
+class StateManager:
+    """
+    SINGLE AUTHORITY FOR DOMAIN STATE MUTATION
+
+    Invariants:
+    - All mutations go through this class
+    - Phase transitions are explicit and guarded
+    - Completed topics cannot be reopened
+    - Proposals cannot be overwritten without rejection
+    - Completion is idempotent
+    """
+
+    def __init__(self, state: Optional[StateDB] = None):
+        self.state = state or StateDB()
+
+    # -----------------
+    # Utilities
+    # -----------------
+
+    def touch(self) -> None:
+        self.state.last_updated = datetime.utcnow()
+
+    # -----------------
+    # Guards
+    # -----------------
+
+    def require_phase(self, *allowed: str) -> None:
+        if self.state.phase not in allowed:
+            raise InvalidPhaseError(
+                f"Action not allowed in phase '{self.state.phase}'. "
+                f"Expected one of {allowed}"
+            )
+
+    def require_topic_selected(self) -> TopicState:
+        topic_id = self.state.current_topic
+        if not topic_id:
+            raise NoTopicSelectedError("No topic is currently selected")
+
+        if topic_id not in self.state.topics:
+            raise StateError(
+                f"Current topic '{topic_id}' not found in topics"
+            )
+
+        return self.state.topics[topic_id]
+
+    # -----------------
+    # Topic navigation
+    # -----------------
+
+    def select_topic(self, topic_id: TopicID) -> None:
+        self.require_phase("choose_topic")
+
+        topic = self.state.topics.get(topic_id)
+
+        # Prevent reopening completed topics
+        if topic and topic.status == "completed":
+            raise StateError("Cannot reopen a completed topic")
+
+        if topic is None:
+            topic = TopicState(topic_id=topic_id)
+            self.state.topics[topic_id] = topic
+            self.state.topic_order.append(topic_id)
+
+        self.state.current_topic = topic_id
+        self.state.phase = "lecture"
+        topic.status = "in_progress"
+
+        self.touch()
+
+    # -----------------
+    # Lecture lifecycle
+    # -----------------
+
+    def set_proposed_lecture(self, content: str) -> None:
+        self.require_phase("lecture")
+        topic = self.require_topic_selected()
+
+        if topic.proposed_lecture is not None:
+            raise StateError(
+                "Lecture proposal already exists. Reject first."
+            )
+
+        topic.proposed_lecture = ProposedLecture(content=content)
+        self.touch()
+
+    def approve_lecture(self) -> None:
+        self.require_phase("lecture")
+        topic = self.require_topic_selected()
+
+        if not topic.proposed_lecture:
+            raise MissingProposalError(
+                "No proposed lecture to approve"
+            )
+
+        topic.lecture = Lecture(
+            content=topic.proposed_lecture.content,
+            approved_at=datetime.utcnow(),
+        )
+        topic.proposed_lecture = None
+
+        self.state.phase = "practice"
+        self.touch()
+
+    def reject_lecture(self) -> None:
+        self.require_phase("lecture")
+        topic = self.require_topic_selected()
+
+        topic.proposed_lecture = None
+        self.touch()
+
+    # -----------------
+    # Practice lifecycle
+    # -----------------
+
+    def set_proposed_practice(self, problems: List[str]) -> None:
+        self.require_phase("practice")
+        topic = self.require_topic_selected()
+
+        if topic.proposed_practice is not None:
+            raise StateError(
+                "Practice proposal already exists. Reject first."
+            )
+
+        topic.proposed_practice = ProposedPracticeSet(
+            problems=problems
+        )
+        self.touch()
+
+    def approve_practice(self) -> None:
+        self.require_phase("practice")
+        topic = self.require_topic_selected()
+
+        if not topic.proposed_practice:
+            raise MissingProposalError(
+                "No proposed practice set to approve"
+            )
+
+        topic.practice_set = PracticeSet(
+            problems=topic.proposed_practice.problems,
+            approved_at=datetime.utcnow(),
+        )
+        topic.proposed_practice = None
+
+        self.state.phase = "attempt"
+        self.touch()
+
+    def reject_practice(self) -> None:
+        self.require_phase("practice")
+        topic = self.require_topic_selected()
+
+        topic.proposed_practice = None
+        self.touch()
+
+    # -----------------
+    # Reflection transition
+    # -----------------
+
+    def move_to_reflection(self) -> None:
+        self.require_phase("attempt")
+
+        topic = self.require_topic_selected()
+
+        if not topic.attempts:
+            raise StateError(
+                "Cannot move to reflection without at least one attempt."
+            )
+
+        self.state.phase = "reflection"
+        self.touch()
+
+    # -----------------
+    # Completion rules
+    # -----------------
+
+    def can_complete_topic(self) -> bool:
+        """
+        Explicit, testable completion constraints.
+        Completion is allowed ONLY in reflection phase.
+        """
+        if self.state.phase != "reflection":
+            return False
+
+        topic = self.require_topic_selected()
+
+        if topic.lecture is None:
+            return False
+
+        if topic.practice_set is None:
+            return False
+
+        if not topic.attempts:
+            return False
+
+        return True
+
+    # -----------------
+    # Completion
+    # -----------------
+
+    def add_attempt(self, problem_id: str, code: str, notes: str | None = None):
+        self.require_phase("attempt")
+        topic = self.require_topic_selected()
+
+        topic.attempts.append(
+            Attempt(
+                problem_id=problem_id,
+                code=code,
+                notes=notes,
+            )
+        )
+
+        self.touch()
+
+    def complete_topic(self) -> None:
+        self.require_phase("reflection")
+
+        topic = self.require_topic_selected()
+
+        # Prevent double completion
+        if topic.status == "completed":
+            raise StateError("Topic already completed")
+
+        if not self.can_complete_topic():
+            raise CompletionNotAllowedError(
+                "Topic cannot be completed: missing required work"
+            )
+
+        # Mark topic completed
+        topic.status = "completed"
+
+        # Record completion snapshot
+        self.state.completed_topics.append(
+            ProgressSnapshot(
+                topic_id=topic.topic_id,
+                completed_at=datetime.utcnow(),
+            )
+        )
+
+        # Clear current topic
+        self.state.current_topic = None
+
+        # -------------------------------------------------
+        # Global curriculum completion check
+        # -------------------------------------------------
+        if len(self.state.completed_topics) == len(self.state.topics):
+            self.state.phase = "completed"
+        else:
+            self.state.phase = "choose_topic"
+
+        # -----------------------------
+        # Invariant safety assertions
+        # -----------------------------
+        if self.state.phase == "completed":
+            assert all(
+                t.status == "completed"
+                for t in self.state.topics.values()
+            )
+
+        assert topic.status == "completed"
+        assert self.state.current_topic is None
+
+        self.touch()
+-----------------------
+
+----- gui\app.py -----
+import tkinter as tk
+from tkinter import messagebox, scrolledtext
+from pathlib import Path
+import os
+
+from dotenv import load_dotenv
+load_dotenv(override=True)
+
+from structure.structure import StructureBuilder, NodeMetadata
+from structure.structure_validator import StructureValidator
+from structure.semantic_resolver import resolve_intent
+from structure.content_materializer import ContentMaterializer
+
+
+from core.state import StateDB
+from core.state_manager import StateManager, StateError
+from core.persistence import load_state, save_state
+
+from llm.llm_client import LLMClient
+from llm.lecture_generator import LectureGenerator
+from llm.practice_generator import PracticeGenerator
+
+STATE_PATH = Path("data/state.json")
+WORKSPACE_ROOT = Path("workspace")
+AVAILABLE_TOPICS = ["arrays", "stacks", "queues"]
+
+def build_structure(topics):
+    b = StructureBuilder()
+
+    root = b.folder(name="workspace")
+    topics_folder = b.folder(name="topics", parent_id=root)
+
+    for topic in topics:
+        topic_folder = b.folder(name=topic, parent_id=topics_folder)
+
+        b.file(
+            name="lecture.md",
+            parent_id=topic_folder,
+            metadata=NodeMetadata(
+                role="reference",
+                topic_id=topic,
+                writable=True,
+            ),
+        )
+
+        b.file(
+            name="practice.md",
+            parent_id=topic_folder,
+            metadata=NodeMetadata(
+                role="task",
+                topic_id=topic,
+                writable=True,
+            ),
+        )
+
+    tree = b.build(root_id=root)
+    StructureValidator().validate(tree)
+    return tree
+
+
+class LearningApp:
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Learning System")
+        self.root.geometry("1000x650")
+
+        state = load_state(STATE_PATH)
+        if state is None:
+            state = StateDB()
+            state.phase = "choose_topic"
+
+        self.manager = StateManager(state)
+        self.structure_tree = build_structure(AVAILABLE_TOPICS)
+
+        self.materializer = ContentMaterializer(
+            project_root=WORKSPACE_ROOT
+        )
+
+        api_key = os.getenv("GROQ_API_KEY")
+        self.llm = LLMClient(
+            api_key=api_key,
+            model="llama-3.1-8b-instant",
+        )
+
+        self.lecture_gen = LectureGenerator(self.llm)
+        self.practice_gen = PracticeGenerator(self.llm)
+
+        self.build_ui()
+        self.refresh_ui()
+
+    def sync_files(self):
+        """
+        Sync approved lecture and practice
+        to filesystem using structure tree.
+        """
+
+        state = self.manager.state
+        topic_id = state.current_topic
+
+        if not topic_id:
+            return
+
+        topic = state.topics[topic_id]
+
+        for node in self.structure_tree.nodes.values():
+
+            if (
+                    node.type != "file"
+                    or node.metadata.topic_id != topic_id
+            ):
+                continue
+
+            intent = resolve_intent(node)
+
+            relative_path = (
+                    Path("topics") / topic_id / node.name
+            )
+
+            # Lecture
+            if (
+                    node.metadata.role == "reference"
+                    and topic.lecture is not None
+            ):
+                self.materializer.materialize(
+                    intent=intent,
+                    relative_path=relative_path,
+                    content=topic.lecture.content,
+                    granted_approvals={
+                        "human_approval",
+                        "topic_selected",
+                    },
+                    action="save",
+                    allow_overwrite=True,
+                )
+
+            # Practice
+            elif (
+                    node.metadata.role == "task"
+                    and topic.practice_set is not None
+            ):
+                content = "\n".join(
+                    f"- {p}"
+                    for p in topic.practice_set.problems
+                )
+
+                self.materializer.materialize(
+                    intent=intent,
+                    relative_path=relative_path,
+                    content=content,
+                    granted_approvals={
+                        "human_approval",
+                        "topic_selected",
+                    },
+                    action="save",
+                    allow_overwrite=True,
+                )
+
+    # =====================================================
+    # UI Layout
+    # =====================================================
+
+    def build_ui(self):
+
+        # Top status
+        self.info_label = tk.Label(self.root, text="", font=("Arial", 12))
+        self.info_label.pack(pady=5)
+
+        # Main content frame
+        main_frame = tk.Frame(self.root)
+        main_frame.pack(fill=tk.BOTH, expand=True)
+
+        # Left: content display
+        self.text_area = scrolledtext.ScrolledText(
+            main_frame, width=70
+        )
+        self.text_area.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5)
+
+        # Right: attempts history (scrollable)
+        self.attempt_frame = tk.Frame(main_frame)
+        self.attempt_frame.pack(side=tk.RIGHT, fill=tk.Y)
+
+        tk.Label(self.attempt_frame, text="Attempts").pack()
+
+        self.attempt_list = scrolledtext.ScrolledText(
+            self.attempt_frame,
+            width=30,
+            height=25,
+            state="disabled"
+        )
+        self.attempt_list.pack(padx=5, pady=5)
+
+        # Bottom dynamic action frame
+        self.action_frame = tk.Frame(self.root)
+        self.action_frame.pack(fill=tk.X, pady=10)
+
+    # =====================================================
+    # UI Refresh
+    # =====================================================
+
+    def refresh_ui(self):
+
+        self.text_area.delete("1.0", tk.END)
+        self.attempt_list.config(state="normal")
+        self.attempt_list.delete("1.0", tk.END)
+        self.attempt_list.config(state="disabled")
+
+        for w in self.action_frame.winfo_children():
+            w.destroy()
+
+        phase = self.manager.state.phase
+        topic = self.manager.state.current_topic
+
+        self.info_label.config(
+            text=f"Phase: {phase} | Topic: {topic}"
+        )
+
+        try:
+
+            # -------------------------
+            # Choose Topic
+            # -------------------------
+            if phase == "choose_topic":
+                for t in AVAILABLE_TOPICS:
+                    tk.Button(
+                        self.action_frame,
+                        text=t,
+                        command=lambda x=t: self.select_topic(x),
+                        width=15
+                    ).pack(side=tk.LEFT, padx=5)
+
+            # -------------------------
+            # Lecture Phase
+            # -------------------------
+            elif phase == "lecture":
+                topic_state = self.manager.require_topic_selected()
+
+                if topic_state.proposed_lecture:
+                    self.text_area.insert(
+                        tk.END,
+                        topic_state.proposed_lecture.content
+                    )
+
+                    tk.Button(
+                        self.action_frame,
+                        text="Approve",
+                        command=self.approve_lecture
+                    ).pack(side=tk.LEFT, padx=5)
+
+                    tk.Button(
+                        self.action_frame,
+                        text="Reject",
+                        command=self.reject_lecture
+                    ).pack(side=tk.LEFT, padx=5)
+
+                else:
+                    tk.Button(
+                        self.action_frame,
+                        text="Generate Lecture",
+                        command=self.generate_lecture
+                    ).pack()
+
+            # -------------------------
+            # Practice Phase
+            # -------------------------
+            elif phase == "practice":
+                topic_state = self.manager.require_topic_selected()
+
+                if topic_state.proposed_practice:
+                    content = "\n".join(
+                        topic_state.proposed_practice.problems
+                    )
+                    self.text_area.insert(tk.END, content)
+
+                    tk.Button(
+                        self.action_frame,
+                        text="Approve",
+                        command=self.approve_practice
+                    ).pack(side=tk.LEFT, padx=5)
+
+                    tk.Button(
+                        self.action_frame,
+                        text="Reject",
+                        command=self.reject_practice
+                    ).pack(side=tk.LEFT, padx=5)
+
+                else:
+                    tk.Button(
+                        self.action_frame,
+                        text="Generate Practice",
+                        command=self.generate_practice
+                    ).pack()
+
+            # -------------------------
+            # Attempt Phase
+            # -------------------------
+            elif phase == "attempt":
+
+                topic_state = self.manager.require_topic_selected()
+
+                # Compact form
+                form = tk.Frame(self.action_frame)
+                form.pack()
+
+                tk.Label(form, text="Problem").grid(row=0, column=0)
+                self.problem_entry = tk.Entry(form, width=20)
+                self.problem_entry.grid(row=0, column=1, padx=5)
+
+                tk.Label(form, text="Code").grid(row=1, column=0)
+                self.code_box = scrolledtext.ScrolledText(
+                    form,
+                    width=40,
+                    height=4
+                )
+                self.code_box.grid(row=1, column=1, padx=5)
+
+                tk.Button(
+                    form,
+                    text="Submit",
+                    command=self.submit_attempt
+                ).grid(row=2, column=1, pady=5)
+
+                tk.Button(
+                    self.action_frame,
+                    text="Move to Reflection",
+                    command=self.move_to_reflection
+                ).pack(pady=5)
+
+                # Attempt history
+                if topic_state.attempts:
+                    self.attempt_list.config(state="normal")
+                    for a in topic_state.attempts:
+                        self.attempt_list.insert(
+                            tk.END,
+                            f"{a.problem_id}\n"
+                        )
+                    self.attempt_list.config(state="disabled")
+
+            # -------------------------
+            # Reflection Phase
+            # -------------------------
+            elif phase == "reflection":
+
+                if self.manager.can_complete_topic():
+                    tk.Button(
+                        self.action_frame,
+                        text="Complete Topic",
+                        command=self.complete_topic,
+                        width=20
+                    ).pack()
+
+            # -------------------------
+            # Completed
+            # -------------------------
+            elif phase == "completed":
+                self.text_area.insert(
+                    tk.END,
+                    "All topics completed."
+                )
+
+        except StateError as e:
+            messagebox.showerror("State Error", str(e))
+
+    # =====================================================
+    # Actions
+    # =====================================================
+
+    def select_topic(self, topic):
+        self.manager.select_topic(topic)
+        self.save_and_refresh()
+
+    def generate_lecture(self):
+        topic = self.manager.require_topic_selected()
+        content = self.lecture_gen.generate(topic=topic.topic_id)
+        self.manager.set_proposed_lecture(content)
+        self.refresh_ui()
+
+    def approve_lecture(self):
+        self.manager.approve_lecture()
+        self.sync_files()
+        self.save_and_refresh()
+
+    def reject_lecture(self):
+        self.manager.reject_lecture()
+        self.refresh_ui()
+
+    def generate_practice(self):
+        topic = self.manager.require_topic_selected()
+        problems = self.practice_gen.generate(topic=topic.topic_id)
+        self.manager.set_proposed_practice(problems)
+        self.refresh_ui()
+
+    def approve_practice(self):
+        self.manager.approve_practice()
+        self.sync_files()
+        self.save_and_refresh()
+
+    def reject_practice(self):
+        self.manager.reject_practice()
+        self.refresh_ui()
+
+    def submit_attempt(self):
+        try:
+            problem_id = self.problem_entry.get().strip()
+            code = self.code_box.get("1.0", tk.END).strip()
+
+            if not problem_id or not code:
+                messagebox.showerror(
+                    "Error",
+                    "Problem and code required."
+                )
+                return
+
+            self.manager.add_attempt(
+                problem_id=problem_id,
+                code=code,
+                notes=None,
+            )
+
+            save_state(self.manager.state, STATE_PATH)
+
+            self.problem_entry.delete(0, tk.END)
+            self.code_box.delete("1.0", tk.END)
+
+            self.refresh_ui()
+
+        except StateError as e:
+            messagebox.showerror("State Error", str(e))
+
+    def move_to_reflection(self):
+        self.manager.move_to_reflection()
+        self.save_and_refresh()
+
+    def complete_topic(self):
+        self.manager.complete_topic()
+        self.save_and_refresh()
+
+    def save_and_refresh(self):
+        save_state(self.manager.state, STATE_PATH)
+        self.refresh_ui()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = LearningApp(root)
+    root.mainloop()
+-----------------------
+
+----- llm\lecture_generator.py -----
+from llm.llm_client import LLMClient
+
+
+SYSTEM_PROMPT = """
+You are an educational content generator.
+You ONLY produce lecture text.
+Do not mention files, saving, or next steps.
+"""
+
+
+class LectureGenerator:
+    def __init__(self, llm: LLMClient):
+        self.llm = llm
+
+    def generate(self, *, topic: str) -> str:
+        return self.llm.complete(
+            system=SYSTEM_PROMPT,
+            user=f"Write a clear lecture on the topic: {topic}",
+        )
+-----------------------
+
+----- llm\llm_client.py -----
+import time
+from groq import Groq
+
+
+class LLMClient:
+    """
+    Thin wrapper over Groq with enforced rate limiting.
+
+    Guarantees:
+    - LLM never touches state
+    - LLM never touches filesystem
+    - All calls are throttled
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str,
+        temperature: float = 0.3,
+        min_interval_sec: float = 1.0,  # 👈 rate limit
+    ):
+        self.client = Groq(api_key=api_key)
+        self.model = model
+        self.temperature = temperature
+        self.min_interval_sec = min_interval_sec
+
+        self._last_call_ts: float | None = None
+
+    def _throttle(self) -> None:
+        if self._last_call_ts is None:
+            return
+
+        elapsed = time.time() - self._last_call_ts
+        remaining = self.min_interval_sec - elapsed
+
+        if remaining > 0:
+            time.sleep(remaining)
+
+    def complete(self, *, system: str, user: str) -> str:
+        # enforce rate limit
+        self._throttle()
+
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            temperature=self.temperature,
+        )
+
+        # mark call time AFTER success
+        self._last_call_ts = time.time()
+
+        return response.choices[0].message.content.strip()
+-----------------------
+
+----- llm\practice_generator.py -----
+from llm.llm_client import LLMClient
+
+
+SYSTEM_PROMPT = """
+You suggest practice problems.
+Return a clean bullet list of problem identifiers only.
+No explanations.
+"""
+
+
+class PracticeGenerator:
+    def __init__(self, llm: LLMClient):
+        self.llm = llm
+
+    def generate(self, *, topic: str) -> list[str]:
+        raw = self.llm.complete(
+            system=SYSTEM_PROMPT,
+            user=f"Suggest practice problems for topic: {topic}",
+        )
+
+        return [
+            line.strip("- ").strip()
+            for line in raw.splitlines()
+            if line.strip()
+        ]
+-----------------------
+
+----- llm\summary_generator.py -----
+from llm.llm_client import LLMClient
+
+
+SYSTEM_PROMPT = """
+You summarize learning progress.
+Focus on insights, mistakes, and improvement.
+No judgment.
+"""
+
+
+class SummaryGenerator:
+    def __init__(self, llm: LLMClient):
+        self.llm = llm
+
+    def generate(self, *, drafts: list[str]) -> str:
+        joined = "\n\n---\n\n".join(drafts)
+
+        return self.llm.complete(
+            system=SYSTEM_PROMPT,
+            user=f"Summarize the following drafts:\n{joined}",
+        )
+-----------------------
+
+----- repo_dump_helper.py -----
+from pathlib import Path
+
+# =====================
+# Config
+# =====================
+
+PROJECT_ROOT = Path(__file__).parent
+OUTPUT_FILE = PROJECT_ROOT / "py_dump.txt"
+
+IGNORED_DIRS = {
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".git",
+    ".idea",
+    ".pytest_cache",
+}
+
+IGNORED_FILES = {
+    "__init__.py",  # optional: remove if you want these included
+}
+
+
+# =====================
+# Dump logic
+# =====================
+
+def should_ignore(path: Path) -> bool:
+    for part in path.parts:
+        if part in IGNORED_DIRS:
+            return True
+    if path.name in IGNORED_FILES:
+        return True
+    return False
+
+
+def dump_python_files():
+    with OUTPUT_FILE.open("w", encoding="utf-8") as out:
+        for py_file in sorted(PROJECT_ROOT.rglob("*.py")):
+            if should_ignore(py_file):
+                continue
+
+            rel_path = py_file.relative_to(PROJECT_ROOT)
+
+            out.write(f"----- {rel_path} -----\n")
+
+            try:
+                content = py_file.read_text(encoding="utf-8")
+            except Exception as e:
+                content = f"<<ERROR READING FILE: {e}>>"
+
+            out.write(content.rstrip() + "\n")
+            out.write("-" * 23 + "\n\n")
+
+    print(f"Dump written to: {OUTPUT_FILE}")
+
+
+# =====================
+# Entry point
+# =====================
+
+if __name__ == "__main__":
+    dump_python_files()
+-----------------------
+
+----- structure\content_materializer.py -----
+from pathlib import Path
+from typing import Set
+
+from structure.semantic_resolver import ResolvedIntent
+
+
+# =====================
+# Errors
+# =====================
+
+class MaterializationError(Exception):
+    pass
+
+
+class ApprovalError(MaterializationError):
+    pass
+
+
+class OverwriteError(MaterializationError):
+    pass
+
+
+class ActionNotAllowedError(MaterializationError):
+    pass
+
+
+# =====================
+# Content Materializer
+# =====================
+
+class ContentMaterializer:
+    """
+    Phase 3D: Intent → Side Effects
+
+    This class:
+    - performs filesystem writes
+    - enforces approval gates
+    - enforces overwrite rules
+    - prevents path traversal outside project_root
+    - NEVER interprets metadata
+    """
+
+    def __init__(self, *, project_root: Path):
+        self.project_root = project_root.resolve()
+
+    # ---------------------
+    # Public API
+    # ---------------------
+
+    def materialize(
+        self,
+        *,
+        intent: ResolvedIntent,
+        relative_path: Path,
+        content: str,
+        granted_approvals: Set[str],
+        action: str,
+        allow_overwrite: bool = False,
+    ) -> Path:
+        """
+        Execute a single materialization action.
+        """
+
+        self._check_action_allowed(intent, action)
+        self._check_approvals(intent, granted_approvals)
+
+        target_path = self._resolve_safe_path(relative_path)
+
+        if action in {"generate", "save"}:
+            self._write_file(
+                path=target_path,
+                content=content,
+                allow_overwrite=allow_overwrite,
+            )
+
+        elif action == "append":
+            self._append_file(
+                path=target_path,
+                content=content,
+            )
+
+        else:
+            raise ActionNotAllowedError(f"Unknown action: {action}")
+
+        return target_path
+
+    # ---------------------
+    # Path Safety
+    # ---------------------
+
+    def _resolve_safe_path(self, relative_path: Path) -> Path:
+        """
+        Resolve path and ensure it does not escape project_root.
+        """
+        target_path = (self.project_root / relative_path).resolve()
+
+        if not str(target_path).startswith(str(self.project_root)):
+            raise MaterializationError(
+                f"Path escape detected: {relative_path}"
+            )
+
+        return target_path
+
+    # ---------------------
+    # Guards
+    # ---------------------
+
+    def _check_action_allowed(
+        self,
+        intent: ResolvedIntent,
+        action: str,
+    ) -> None:
+        if action not in intent.allowed_actions:
+            raise ActionNotAllowedError(
+                f"Action '{action}' not allowed for node {intent.node_id}. "
+                f"Allowed: {intent.allowed_actions}"
+            )
+
+    def _check_approvals(
+        self,
+        intent: ResolvedIntent,
+        granted: Set[str],
+    ) -> None:
+        missing = intent.required_approvals - granted
+        if missing:
+            raise ApprovalError(
+                f"Missing required approvals: {missing}"
+            )
+
+    # ---------------------
+    # Filesystem actions
+    # ---------------------
+
+    def _write_file(
+        self,
+        *,
+        path: Path,
+        content: str,
+        allow_overwrite: bool,
+    ) -> None:
+        if path.exists() and not allow_overwrite:
+            raise OverwriteError(
+                f"Refusing to overwrite existing file: {path}"
+            )
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def _append_file(
+        self,
+        *,
+        path: Path,
+        content: str,
+    ) -> None:
+        if not path.exists():
+            raise MaterializationError(
+                f"Cannot append to non-existent file: {path}"
+            )
+
+        with path.open("a", encoding="utf-8") as f:
+            f.write(content)
+-----------------------
+
+----- structure\materialize.py -----
+from pathlib import Path
+from structure.structure import StructureTree, StructureNode
+
+
+class MaterializationError(Exception):
+    pass
+
+
+class TreeMaterializer:
+    def __init__(self, root_path: Path):
+        self.root_path = root_path
+
+    def materialize(self, tree: StructureTree) -> None:
+        root_node = tree.get(tree.root_id)
+        self._walk(
+            node=root_node,
+            tree=tree,
+            current_path=self.root_path,
+        )
+
+    def _walk(
+        self,
+        *,
+        node: StructureNode,
+        tree: StructureTree,
+        current_path: Path,
+    ) -> None:
+        target_path = current_path / node.name
+
+        if node.type == "folder":
+            target_path.mkdir(parents=True, exist_ok=True)
+
+            for child_id in node.children_ids:
+                child = tree.get(child_id)
+                self._walk(
+                    node=child,
+                    tree=tree,
+                    current_path=target_path,
+                )
+
+        elif node.type == "file":
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.touch(exist_ok=True)
+
+        else:
+            raise MaterializationError(
+                f"Unknown node type: {node.type}"
+            )
+-----------------------
+
+----- structure\semantic_resolver.py -----
+from typing import Literal, Set
+from pydantic import BaseModel
+
+from structure.structure import StructureNode
+
+# =====================
+# Types
+# =====================
+
+ContentKind = Literal[
+    "lecture",
+    "practice",
+    "draft",
+    "index",
+    "reference",
+    "none",
+]
+
+Action = Literal[
+    "read",
+    "generate",
+    "save",
+    "append",
+]
+
+FileFormat = Literal[
+    "md",
+    "json",
+    "text",
+    "none",
+]
+
+# =====================
+# Resolved Intent
+# =====================
+
+class ResolvedIntent(BaseModel):
+    """
+    Pure semantic interpretation of a StructureNode.
+
+    NO side effects.
+    NO filesystem access.
+    NO state access.
+    """
+
+    node_id: str
+
+    # semantic meaning
+    content_kind: ContentKind
+    expected_format: FileFormat
+
+    # permissions
+    writable: bool
+    allowed_actions: Set[Action]
+
+    # control / gating
+    required_approvals: Set[str]
+
+
+# =====================
+# Resolver
+# =====================
+
+def resolve_intent(node: StructureNode) -> ResolvedIntent:
+    """
+    Resolve semantic intent from a single StructureNode.
+
+    This function is PURE:
+    - No filesystem
+    - No StateDB
+    - No human interaction
+    """
+
+    metadata = node.metadata
+
+    # ---------- defaults ----------
+    content_kind: ContentKind = "none"
+    expected_format: FileFormat = "none"
+    writable: bool = False
+    allowed_actions: Set[Action] = {"read"}
+    required_approvals: Set[str] = set()
+
+    # ---------- folder nodes ----------
+    if node.type == "folder":
+        return ResolvedIntent(
+            node_id=node.node_id,
+            content_kind="none",
+            expected_format="none",
+            writable=False,
+            allowed_actions={"read"},
+            required_approvals=set(),
+        )
+
+    # ---------- role → content kind ----------
+    if metadata.role == "reference":
+        content_kind = "reference"
+    elif metadata.role == "task":
+        content_kind = "practice"
+    elif metadata.role == "user_log":
+        content_kind = "draft"
+    else:
+        content_kind = "none"
+
+    # ---------- content kind → format ----------
+    if content_kind != "none":
+        expected_format = "md"
+
+    # ---------- writability ----------
+    writable = metadata.writable
+    if writable:
+        allowed_actions = {"generate", "save"}
+        required_approvals.add("human_approval")
+
+    # ---------- topic binding ----------
+    if metadata.topic_id is not None:
+        required_approvals.add("topic_selected")
+
+    return ResolvedIntent(
+        node_id=node.node_id,
+        content_kind=content_kind,
+        expected_format=expected_format,
+        writable=writable,
+        allowed_actions=allowed_actions,
+        required_approvals=required_approvals,
+    )
+-----------------------
+
+----- structure\structure.py -----
+from typing import Dict, List, Optional, Literal
+from pydantic import BaseModel, ConfigDict
+from uuid import uuid4
+
+# =====================
+# Types
+# =====================
+
+NodeType = Literal["folder", "file"]
+
+
+def new_id() -> str:
+    return uuid4().hex
+
+
+# =====================
+# Metadata
+# =====================
+
+class NodeMetadata(BaseModel):
+    role: Optional[Literal["reference", "task", "user_log"]] = None
+    topic_id: Optional[str] = None
+    scope: Optional[str] = None
+    writable: bool = False
+
+
+# =====================
+# Core Node (NON-PYDANTIC)
+# =====================
+
+class StructureNode:
+    def __init__(
+        self,
+        *,
+        node_id: Optional[str] = None,
+        name: str,
+        node_type: NodeType,
+        parent_id: Optional[str] = None,
+        metadata: Optional[NodeMetadata] = None,
+    ):
+        self.node_id: str = node_id or new_id()
+        self.name: str = name
+        self.type: NodeType = node_type
+        self.parent_id: Optional[str] = parent_id
+        self.children_ids: List[str] = []
+        self.metadata: NodeMetadata = metadata or NodeMetadata()
+
+
+# =====================
+# Tree (PYDANTIC WRAPPER)
+# =====================
+
+class StructureTree(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    root_id: str
+    nodes: Dict[str, StructureNode]
+
+    # ---------- lookup ----------
+    def get(self, node_id: str) -> StructureNode:
+        return self.nodes[node_id]
+
+    # ---------- navigation ----------
+    def parent(self, node_id: str) -> Optional[StructureNode]:
+        pid = self.nodes[node_id].parent_id
+        return self.nodes.get(pid) if pid else None
+
+    def children(self, node_id: str) -> List[StructureNode]:
+        return [self.nodes[cid] for cid in self.nodes[node_id].children_ids]
+
+    def siblings(self, node_id: str) -> List[StructureNode]:
+        parent = self.parent(node_id)
+        if not parent:
+            return []
+        return [
+            self.nodes[cid]
+            for cid in parent.children_ids
+            if cid != node_id
+        ]
+
+
+# =====================
+# Builder
+# =====================
+
+class StructureBuilder:
+    def __init__(self):
+        self.nodes: Dict[str, StructureNode] = {}
+
+    def folder(
+        self,
+        *,
+        name: str,
+        parent_id: Optional[str] = None,
+        metadata: Optional[NodeMetadata] = None,
+    ) -> str:
+        node = StructureNode(
+            name=name,
+            node_type="folder",
+            parent_id=parent_id,
+            metadata=metadata,
+        )
+        self.nodes[node.node_id] = node
+
+        if parent_id:
+            self.nodes[parent_id].children_ids.append(node.node_id)
+
+        return node.node_id
+
+    def file(
+        self,
+        *,
+        name: str,
+        parent_id: str,
+        metadata: Optional[NodeMetadata] = None,
+    ) -> str:
+        node = StructureNode(
+            name=name,
+            node_type="file",
+            parent_id=parent_id,
+            metadata=metadata,
+        )
+        self.nodes[node.node_id] = node
+        self.nodes[parent_id].children_ids.append(node.node_id)
+        return node.node_id
+
+    def build(self, *, root_id: str) -> StructureTree:
+        return StructureTree(root_id=root_id, nodes=self.nodes)
+-----------------------
+
+----- structure\structure_validator.py -----
+from typing import Set
+from structure.structure import StructureTree
+
+
+class StructureValidationError(Exception):
+    pass
+
+
+class StructureValidator:
+    def validate(self, tree: StructureTree) -> None:
+        if tree.root_id not in tree.nodes:
+            raise StructureValidationError("Root node does not exist")
+
+        root = tree.nodes[tree.root_id]
+
+        if root.parent_id is not None:
+            raise StructureValidationError("Root node must not have a parent")
+
+        visited: Set[str] = set()
+        self._dfs(tree, tree.root_id, visited, path=set())
+
+        # orphan check
+        unreachable = set(tree.nodes.keys()) - visited
+        if unreachable:
+            raise StructureValidationError(
+                f"Unreachable nodes detected: {unreachable}"
+            )
+
+    def _dfs(
+        self,
+        tree: StructureTree,
+        node_id: str,
+        visited: Set[str],
+        path: Set[str],
+    ) -> None:
+        if node_id in path:
+            raise StructureValidationError(
+                f"Cycle detected at node {node_id}"
+            )
+
+        node = tree.nodes[node_id]
+
+        # ---------- structural rules ----------
+        if node.type == "file" and node.children_ids:
+            raise StructureValidationError(
+                f"File node '{node.name}' cannot have children"
+            )
+
+        # ---------- metadata rules ----------
+        metadata = node.metadata
+
+        # Directories must not declare content roles
+        if node.type == "folder" and metadata.role is not None:
+            raise StructureValidationError(
+                f"Folder '{node.name}' must not declare role '{metadata.role}'"
+            )
+
+        # Writable nodes must be files
+        if metadata.writable and node.type != "file":
+            raise StructureValidationError(
+                f"Only file nodes can be writable: '{node.name}'"
+            )
+
+        # Writable files must declare a role
+        if metadata.writable and metadata.role is None:
+            raise StructureValidationError(
+                f"Writable file '{node.name}' must declare a role"
+            )
+
+        # Topic-bound content must be files
+        if metadata.topic_id is not None and node.type != "file":
+            raise StructureValidationError(
+                f"Topic-bound node '{node.name}' must be a file"
+            )
+
+        visited.add(node_id)
+        path.add(node_id)
+
+        seen_children: Set[str] = set()
+
+        for child_id in node.children_ids:
+            if child_id not in tree.nodes:
+                raise StructureValidationError(
+                    f"Node '{node.name}' references missing child {child_id}"
+                )
+
+            if child_id in seen_children:
+                raise StructureValidationError(
+                    f"Duplicate child reference {child_id} under '{node.name}'"
+                )
+
+            seen_children.add(child_id)
+
+            child = tree.nodes[child_id]
+
+            if child.parent_id != node_id:
+                raise StructureValidationError(
+                    f"Parent mismatch: '{child.name}' parent is "
+                    f"{child.parent_id}, expected {node_id}"
+                )
+
+            self._dfs(tree, child_id, visited, path)
+
+        path.remove(node_id)
+-----------------------
+
+----- tests\phase1_test.py -----
+from core.state import StateDB, Attempt
+from core.state_manager import (
+    StateManager,
+    NoTopicSelectedError,
+    InvalidPhaseError,
+    MissingProposalError,
+)
+
+
+def banner(msg: str):
+    print("\n" + "=" * 60)
+    print(msg)
+    print("=" * 60)
+
+
+def expect_error(fn, error_type, label):
+    try:
+        fn()
+        print(f"❌ FAIL: {label} (no error raised)")
+    except error_type:
+        print(f"✅ PASS: {label}")
+    except Exception as e:
+        print(f"❌ FAIL: {label} (wrong error: {e})")
+
+
+def expect_ok(fn, label):
+    try:
+        fn()
+        print(f"✅ PASS: {label}")
+    except Exception as e:
+        print(f"❌ FAIL: {label} ({e})")
+
+
+def run_phase1_tests():
+    banner("PHASE 1 — STATE MANAGER TESTS")
+
+    manager = StateManager(StateDB())
+
+    # -------------------------------
+    banner("1. Topic selection")
+    manager.state.phase = "choose_topic"
+
+    expect_ok(
+        lambda: manager.select_topic("hashing"),
+        "Select topic 'hashing'",
+    )
+
+    assert manager.state.current_topic == "hashing"
+    assert manager.state.phase == "lecture"
+
+    # -------------------------------
+    banner("2. Invalid lecture approval")
+    expect_error(
+        lambda: manager.approve_lecture(),
+        MissingProposalError,
+        "Approve lecture without proposal",
+    )
+
+    # -------------------------------
+    banner("3. Lecture lifecycle")
+    expect_ok(
+        lambda: manager.set_proposed_lecture("Hashing basics"),
+        "Set proposed lecture",
+    )
+
+    expect_ok(
+        lambda: manager.approve_lecture(),
+        "Approve lecture",
+    )
+
+    assert manager.state.phase == "practice"
+
+    # -------------------------------
+    banner("4. Invalid practice before proposal")
+    expect_error(
+        lambda: manager.approve_practice(),
+        MissingProposalError,
+        "Approve practice without proposal",
+    )
+
+    # -------------------------------
+    banner("5. Practice lifecycle")
+    expect_ok(
+        lambda: manager.set_proposed_practice(["LC-1", "LC-2"]),
+        "Set proposed practice",
+    )
+
+    expect_ok(
+        lambda: manager.approve_practice(),
+        "Approve practice",
+    )
+
+    assert manager.state.phase == "attempt"
+
+    # -------------------------------
+    banner("6. Invalid lecture action in wrong phase")
+    expect_error(
+        lambda: manager.set_proposed_lecture("Should fail"),
+        InvalidPhaseError,
+        "Set lecture in attempt phase",
+    )
+
+    # -------------------------------
+    banner("7. Completion requires reflection + attempts")
+
+    # Move to reflection
+    expect_ok(
+        lambda: manager.move_to_reflection(),
+        "Move to reflection phase",
+    )
+
+    # Add at least one attempt (required for completion)
+    topic = manager.require_topic_selected()
+    topic.attempts.append(
+        Attempt(
+            problem_id="LC-1",
+            code="print('test')",
+            notes="Test attempt",
+        )
+    )
+
+    expect_ok(
+        lambda: manager.complete_topic(),
+        "Complete topic",
+    )
+
+    assert manager.state.current_topic is None
+    assert manager.state.phase == "completed"
+    assert len(manager.state.completed_topics) == 1
+
+    # -------------------------------
+    banner("8. Invalid actions with no topic selected")
+    expect_error(
+        lambda: manager.set_proposed_lecture("No topic"),
+        NoTopicSelectedError,
+        "Set lecture with no topic selected",
+    )
+
+    banner("PHASE 1 TESTS COMPLETE")
+
+
+if __name__ == "__main__":
+    run_phase1_tests()
+-----------------------
+
+----- tests\phase2_test.py -----
+from pathlib import Path
+import shutil
+
+from core.state_manager import StateManager
+from core.state import StateDB
+from core.persistence import save_state, load_state
+
+
+TEST_DIR = Path("data")
+TEST_FILE = TEST_DIR / "test_state.json"
+
+
+def reset_fs():
+    if TEST_FILE.exists():
+        TEST_FILE.unlink()
+    if TEST_DIR.exists():
+        shutil.rmtree(TEST_DIR)
+    TEST_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def run_phase2_tests():
+    print("\n" + "=" * 60)
+    print("PHASE 2 — STATE PERSISTENCE TESTS")
+    print("=" * 60)
+
+    reset_fs()
+
+    # -------------------------------
+    print("\n1. Save initial state")
+    m1 = StateManager(StateDB())
+    m1.select_topic("arrays")
+
+    save_state(m1.state, TEST_FILE)
+    assert TEST_FILE.exists(), "State file should exist after save"
+    print("✅ PASS: State saved to disk")
+
+    # -------------------------------
+    print("\n2. Load persisted state")
+    loaded_state = load_state(TEST_FILE)
+    assert loaded_state is not None, "Loaded state should not be None"
+
+    m2 = StateManager(loaded_state)
+    assert m2.state.current_topic == "arrays"
+    assert m2.state.phase == "lecture"
+    print("✅ PASS: State loaded correctly")
+
+    # -------------------------------
+    print("\n3. Round-trip integrity")
+    assert m2.state.topic_order == ["arrays"]
+    assert "arrays" in m2.state.topics
+    print("✅ PASS: Topic structure preserved")
+
+    print("\n🎉 PHASE 2 TESTS COMPLETE")
+
+
+if __name__ == "__main__":
+    run_phase2_tests()
+-----------------------
+
+----- tests\phase3A_test.py -----
+"""
+Phase 3A — Structure Tree + Metadata Validation Tests
+
+Covers:
+- node creation
+- parent / child / sibling navigation
+- deep nesting
+- lookup correctness
+- metadata invariants
+- validation failures
+"""
+
+from structure.structure import StructureBuilder, NodeMetadata
+from structure.structure_validator import StructureValidator, StructureValidationError
+
+
+def banner(msg: str):
+    print("\n" + "=" * 60)
+    print(msg)
+    print("=" * 60)
+
+
+def assert_true(cond, msg):
+    if cond:
+        print(f"✅ PASS: {msg}")
+    else:
+        print(f"❌ FAIL: {msg}")
+        raise AssertionError(msg)
+
+
+def assert_raises(fn, msg):
+    try:
+        fn()
+    except StructureValidationError:
+        print(f"✅ PASS: {msg}")
+        return
+    print(f"❌ FAIL: {msg}")
+    raise AssertionError(msg)
+
+
+def run_tests():
+    banner("PHASE 3A — STRUCTURE + METADATA TESTS")
+
+    validator = StructureValidator()
+
+    # -----------------------------
+    banner("1. Basic tree creation")
+    b = StructureBuilder()
+
+    root = b.folder(name="root")
+    topics = b.folder(name="topics", parent_id=root)
+    arrays = b.folder(name="arrays", parent_id=topics)
+    stacks = b.folder(name="stacks", parent_id=topics)
+
+    b.file(
+        name="lecture.md",
+        parent_id=arrays,
+        metadata=NodeMetadata(
+            role="reference",
+            topic_id="arrays",
+            writable=True,
+        ),
+    )
+
+    b.file(
+        name="practice.md",
+        parent_id=arrays,
+        metadata=NodeMetadata(
+            role="task",
+            topic_id="arrays",
+            writable=True,
+        ),
+    )
+
+    tree = b.build(root_id=root)
+    validator.validate(tree)
+
+    assert_true(tree.root_id == root, "Root ID is correct")
+    assert_true(len(tree.nodes) == 6, "All nodes registered")
+
+    # -----------------------------
+    banner("2. Parent navigation")
+    parent = tree.parent(arrays)
+    assert_true(parent.name == "topics", "Parent of arrays is topics")
+
+    # -----------------------------
+    banner("3. Child navigation")
+    children = tree.children(arrays)
+    child_names = {c.name for c in children}
+
+    assert_true("lecture.md" in child_names, "arrays has lecture.md")
+    assert_true("practice.md" in child_names, "arrays has practice.md")
+
+    # -----------------------------
+    banner("4. Sibling navigation")
+    siblings = tree.siblings(arrays)
+    sibling_names = {s.name for s in siblings}
+
+    assert_true("stacks" in sibling_names, "arrays sibling includes stacks")
+    assert_true("arrays" not in sibling_names, "arrays not included as its own sibling")
+
+    # -----------------------------
+    banner("5. Deep nesting stress")
+    current = arrays
+    depth = 25
+
+    for i in range(depth):
+        current = b.folder(name=f"level_{i}", parent_id=current)
+
+    deep_tree = b.build(root_id=root)
+    validator.validate(deep_tree)
+
+    node_id = current
+    for i in reversed(range(depth)):
+        parent = deep_tree.parent(node_id)
+        assert_true(parent is not None, f"Parent exists at depth {i}")
+        node_id = parent.node_id
+
+    # -----------------------------
+    banner("6. Lookup integrity")
+    for node_id, node in tree.nodes.items():
+        fetched = tree.get(node_id)
+        assert_true(fetched is node, f"Lookup works for node {node.name}")
+
+    # -----------------------------
+    banner("7. Root edge cases")
+    assert_true(tree.parent(root) is None, "Root has no parent")
+    assert_true(tree.siblings(root) == [], "Root has no siblings")
+
+    # -----------------------------
+    banner("8. Invalid metadata — writable directory")
+    def bad_writable_dir():
+        b2 = StructureBuilder()
+        r = b2.folder(
+            name="root",
+            metadata=NodeMetadata(writable=True),
+        )
+        t = b2.build(root_id=r)
+        validator.validate(t)
+
+    assert_raises(bad_writable_dir, "Writable directory is rejected")
+
+    # -----------------------------
+    banner("9. Invalid metadata — writable file without role")
+    def bad_writable_file():
+        b3 = StructureBuilder()
+        r = b3.folder(name="root")
+        b3.file(
+            name="oops.md",
+            parent_id=r,
+            metadata=NodeMetadata(writable=True),
+        )
+        t = b3.build(root_id=r)
+        validator.validate(t)
+
+    assert_raises(bad_writable_file, "Writable file without role is rejected")
+
+    # -----------------------------
+    banner("10. Invalid metadata — directory with role")
+    def bad_role_dir():
+        b4 = StructureBuilder()
+        r = b4.folder(
+            name="root",
+            metadata=NodeMetadata(role="reference"),
+        )
+        t = b4.build(root_id=r)
+        validator.validate(t)
+
+    assert_raises(bad_role_dir, "Directory with role is rejected")
+
+    banner("PHASE 3A TESTS COMPLETE")
+
+
+if __name__ == "__main__":
+    run_tests()
+-----------------------
+
+----- tests\phase3B_test.py -----
+from pathlib import Path
+import shutil
+
+from structure.structure import StructureBuilder
+from structure.materialize import TreeMaterializer
+from structure.structure_validator import StructureValidator, StructureValidationError
+
+
+TEST_ROOT = Path("phase3B_test_output")
+
+
+def reset_fs():
+    if TEST_ROOT.exists():
+        shutil.rmtree(TEST_ROOT)
+    TEST_ROOT.mkdir(parents=True, exist_ok=True)
+
+
+def expect_ok(fn, label):
+    try:
+        fn()
+        print(f"✅ PASS: {label}")
+    except Exception as e:
+        print(f"❌ FAIL: {label} -> {e}")
+        raise
+
+
+def expect_fail(fn, label):
+    try:
+        fn()
+        print(f"❌ FAIL: {label} (expected failure)")
+        raise AssertionError(label)
+    except StructureValidationError:
+        print(f"✅ PASS: {label}")
+
+
+# -----------------------------
+# GOOD CASES
+# -----------------------------
+
+def good_simple():
+    b = StructureBuilder()
+    root = b.folder(name="workspace")
+    topics = b.folder(name="topics", parent_id=root)
+    arrays = b.folder(name="arrays", parent_id=topics)
+
+    b.file(name="lecture.md", parent_id=arrays)
+    b.file(name="practice.md", parent_id=arrays)
+
+    tree = b.build(root_id=root)
+
+    StructureValidator().validate(tree)
+    TreeMaterializer(TEST_ROOT).materialize(tree)
+
+
+def good_multiple_topics():
+    b = StructureBuilder()
+    root = b.folder(name="workspace")
+    topics = b.folder(name="topics", parent_id=root)
+
+    a = b.folder(name="arrays", parent_id=topics)
+    b.file(name="lecture.md", parent_id=a)
+
+    s = b.folder(name="stacks", parent_id=topics)
+    b.file(name="lecture.md", parent_id=s)
+    b.file(name="practice.md", parent_id=s)
+
+    tree = b.build(root_id=root)
+
+    StructureValidator().validate(tree)
+    TreeMaterializer(TEST_ROOT).materialize(tree)
+
+
+def good_deep_nesting():
+    b = StructureBuilder()
+    root = b.folder(name="workspace")
+    cur = root
+
+    for i in range(20):
+        cur = b.folder(name=f"level_{i}", parent_id=cur)
+
+    b.file(name="final.txt", parent_id=cur)
+
+    tree = b.build(root_id=root)
+
+    StructureValidator().validate(tree)
+    TreeMaterializer(TEST_ROOT).materialize(tree)
+
+
+# -----------------------------
+# BAD CASES
+# -----------------------------
+
+def bad_file_with_children():
+    b = StructureBuilder()
+    root = b.folder(name="root")
+    f = b.file(name="file.txt", parent_id=root)
+    b.folder(name="illegal", parent_id=f)  # invalid
+
+    tree = b.build(root_id=root)
+    StructureValidator().validate(tree)
+
+
+def bad_cycle():
+    b = StructureBuilder()
+    root = b.folder(name="root")
+    a = b.folder(name="a", parent_id=root)
+
+    # force cycle
+    b.nodes[root].parent_id = a
+
+    tree = b.build(root_id=root)
+    StructureValidator().validate(tree)
+
+
+def bad_orphan():
+    b = StructureBuilder()
+    root = b.folder(name="root")
+    b.folder(name="orphan")  # not connected
+
+    tree = b.build(root_id=root)
+    StructureValidator().validate(tree)
+
+
+def bad_parent_mismatch():
+    b = StructureBuilder()
+    root = b.folder(name="root")
+    a = b.folder(name="a", parent_id=root)
+
+    # corrupt parent reference
+    b.nodes[a].parent_id = None
+
+    tree = b.build(root_id=root)
+    StructureValidator().validate(tree)
+
+
+# -----------------------------
+# RUNNER
+# -----------------------------
+
+def run_all():
+    reset_fs()
+
+    print("\n--- GOOD CASES ---")
+    expect_ok(good_simple, "simple structure")
+    expect_ok(good_multiple_topics, "multiple topics")
+    expect_ok(good_deep_nesting, "deep nesting")
+
+    print("\n--- BAD CASES ---")
+    expect_fail(bad_file_with_children, "file has children")
+    expect_fail(bad_cycle, "cycle detected")
+    expect_fail(bad_orphan, "orphan node detected")
+    expect_fail(bad_parent_mismatch, "parent mismatch detected")
+
+    print("\n🎉 PHASE 3B ALL TESTS PASSED")
+
+
+if __name__ == "__main__":
+    run_all()
+-----------------------
+
+----- tests\phase3C_test.py -----
+import pytest
+
+from structure.structure import StructureNode, NodeMetadata
+from structure.semantic_resolver import resolve_intent
+
+
+# =====================
+# Helpers
+# =====================
+
+def make_file_node(
+    *,
+    name="test.md",
+    role=None,
+    topic_id=None,
+    writable=False,
+):
+    return StructureNode(
+        name=name,
+        node_type="file",
+        metadata=NodeMetadata(
+            role=role,
+            topic_id=topic_id,
+            writable=writable,
+        ),
+    )
+
+
+def make_folder_node(name="folder"):
+    return StructureNode(
+        name=name,
+        node_type="folder",
+    )
+
+
+# =====================
+# Folder behavior
+# =====================
+
+def test_folder_node_is_inert():
+    node = make_folder_node()
+
+    intent = resolve_intent(node)
+
+    assert intent.content_kind == "none"
+    assert intent.writable is False
+    assert intent.allowed_actions == {"read"}
+    assert intent.expected_format == "none"
+    assert intent.required_approvals == set()
+
+
+# =====================
+# Role → content kind
+# =====================
+
+@pytest.mark.parametrize(
+    "role, expected_kind",
+    [
+        ("reference", "reference"),
+        ("task", "practice"),
+        ("user_log", "draft"),
+        (None, "none"),
+    ],
+)
+def test_role_maps_to_content_kind(role, expected_kind):
+    node = make_file_node(role=role)
+
+    intent = resolve_intent(node)
+
+    assert intent.content_kind == expected_kind
+
+
+def test_content_kind_implies_markdown_format():
+    node = make_file_node(role="reference")
+
+    intent = resolve_intent(node)
+
+    assert intent.expected_format == "md"
+
+
+def test_none_content_has_no_format():
+    node = make_file_node(role=None)
+
+    intent = resolve_intent(node)
+
+    assert intent.expected_format == "none"
+
+
+# =====================
+# Writable behavior
+# =====================
+
+def test_non_writable_file_is_read_only():
+    node = make_file_node(writable=False)
+
+    intent = resolve_intent(node)
+
+    assert intent.writable is False
+    assert intent.allowed_actions == {"read"}
+    assert "human_approval" not in intent.required_approvals
+
+
+def test_writable_file_requires_human_approval():
+    node = make_file_node(
+        role="user_log",
+        writable=True,
+    )
+
+    intent = resolve_intent(node)
+
+    assert intent.writable is True
+    assert intent.allowed_actions == {"generate", "save"}
+    assert "human_approval" in intent.required_approvals
+
+
+# =====================
+# Topic binding
+# =====================
+
+def test_topic_bound_file_requires_topic_selected():
+    node = make_file_node(
+        role="task",
+        topic_id="arrays",
+    )
+
+    intent = resolve_intent(node)
+
+    assert "topic_selected" in intent.required_approvals
+
+
+def test_topic_unbound_file_does_not_require_topic():
+    node = make_file_node(
+        role="reference",
+        topic_id=None,
+    )
+
+    intent = resolve_intent(node)
+
+    assert "topic_selected" not in intent.required_approvals
+
+
+# =====================
+# Combined constraints
+# =====================
+
+def test_writable_and_topic_bound_requires_both_approvals():
+    node = make_file_node(
+        role="user_log",
+        topic_id="arrays",
+        writable=True,
+    )
+
+    intent = resolve_intent(node)
+
+    assert intent.required_approvals == {
+        "human_approval",
+        "topic_selected",
+    }
+
+
+# =====================
+# Purity / safety checks
+# =====================
+
+def test_resolver_does_not_mutate_node():
+    node = make_file_node(role="reference", writable=True)
+
+    original_role = node.metadata.role
+    original_writable = node.metadata.writable
+
+    resolve_intent(node)
+
+    assert node.metadata.role == original_role
+    assert node.metadata.writable == original_writable
+-----------------------
+
+----- tests\phase3D_test.py -----
+import pytest
+from pathlib import Path
+
+from structure.content_materializer import (
+    ContentMaterializer,
+    ApprovalError,
+    OverwriteError,
+    ActionNotAllowedError,
+    MaterializationError,
+)
+from structure.semantic_resolver import ResolvedIntent
+
+
+# =====================
+# Fixtures
+# =====================
+
+@pytest.fixture
+def materializer(tmp_path: Path):
+    return ContentMaterializer(project_root=tmp_path)
+
+
+def base_intent(
+    *,
+    writable=False,
+    allowed_actions={"read"},
+    required_approvals=set(),
+):
+    return ResolvedIntent(
+        node_id="node-1",
+        content_kind="draft",
+        expected_format="md",
+        writable=writable,
+        allowed_actions=allowed_actions,
+        required_approvals=required_approvals,
+    )
+
+
+# =====================
+# Action gating
+# =====================
+
+def test_action_not_allowed(materializer):
+    intent = base_intent(
+        writable=False,
+        allowed_actions={"read"},
+    )
+
+    with pytest.raises(ActionNotAllowedError):
+        materializer.materialize(
+            intent=intent,
+            relative_path=Path("a.md"),
+            content="hello",
+            granted_approvals=set(),
+            action="save",
+        )
+
+
+# =====================
+# Approval gating
+# =====================
+
+def test_missing_required_approval(materializer):
+    intent = base_intent(
+        writable=True,
+        allowed_actions={"save"},
+        required_approvals={"human_approval"},
+    )
+
+    with pytest.raises(ApprovalError):
+        materializer.materialize(
+            intent=intent,
+            relative_path=Path("a.md"),
+            content="hello",
+            granted_approvals=set(),
+            action="save",
+        )
+
+
+def test_all_required_approvals_present(materializer):
+    intent = base_intent(
+        writable=True,
+        allowed_actions={"save"},
+        required_approvals={"human_approval"},
+    )
+
+    path = materializer.materialize(
+        intent=intent,
+        relative_path=Path("a.md"),
+        content="hello",
+        granted_approvals={"human_approval"},
+        action="save",
+    )
+
+    assert path.exists()
+    assert path.read_text() == "hello"
+
+
+# =====================
+# Overwrite protection
+# =====================
+
+def test_overwrite_disallowed_by_default(materializer):
+    intent = base_intent(
+        writable=True,
+        allowed_actions={"save"},
+    )
+
+    path = materializer.materialize(
+        intent=intent,
+        relative_path=Path("a.md"),
+        content="first",
+        granted_approvals=set(),
+        action="save",
+    )
+
+    assert path.exists()
+
+    with pytest.raises(OverwriteError):
+        materializer.materialize(
+            intent=intent,
+            relative_path=Path("a.md"),
+            content="second",
+            granted_approvals=set(),
+            action="save",
+        )
+
+
+def test_overwrite_allowed_when_flag_set(materializer):
+    intent = base_intent(
+        writable=True,
+        allowed_actions={"save"},
+    )
+
+    materializer.materialize(
+        intent=intent,
+        relative_path=Path("a.md"),
+        content="first",
+        granted_approvals=set(),
+        action="save",
+    )
+
+    path = materializer.materialize(
+        intent=intent,
+        relative_path=Path("a.md"),
+        content="second",
+        granted_approvals=set(),
+        action="save",
+        allow_overwrite=True,
+    )
+
+    assert path.read_text() == "second"
+
+
+# =====================
+# Append behavior
+# =====================
+
+def test_append_to_existing_file(materializer):
+    intent = base_intent(
+        writable=True,
+        allowed_actions={"append"},
+    )
+
+    path = materializer.project_root / "a.md"
+    path.write_text("hello")
+
+    materializer.materialize(
+        intent=intent,
+        relative_path=Path("a.md"),
+        content=" world",
+        granted_approvals=set(),
+        action="append",
+    )
+
+    assert path.read_text() == "hello world"
+
+
+def test_append_to_missing_file_raises(materializer):
+    intent = base_intent(
+        writable=True,
+        allowed_actions={"append"},
+    )
+
+    with pytest.raises(MaterializationError):
+        materializer.materialize(
+            intent=intent,
+            relative_path=Path("missing.md"),
+            content="boom",
+            granted_approvals=set(),
+            action="append",
+        )
+
+
+# =====================
+# Directory creation
+# =====================
+
+def test_parent_directories_are_created(materializer):
+    intent = base_intent(
+        writable=True,
+        allowed_actions={"save"},
+    )
+
+    path = materializer.materialize(
+        intent=intent,
+        relative_path=Path("deep/nested/file.md"),
+        content="data",
+        granted_approvals=set(),
+        action="save",
+    )
+
+    assert path.exists()
+    assert path.read_text() == "data"
+
+
+# =====================
+# Safety invariants
+# =====================
+
+def test_materializer_does_not_mutate_intent(materializer):
+    intent = base_intent(
+        writable=True,
+        allowed_actions={"save"},
+    )
+
+    allowed_before = intent.allowed_actions.copy()
+    approvals_before = intent.required_approvals.copy()
+
+    materializer.materialize(
+        intent=intent,
+        relative_path=Path("a.md"),
+        content="hello",
+        granted_approvals=set(),
+        action="save",
+    )
+
+    assert intent.allowed_actions == allowed_before
+    assert intent.required_approvals == approvals_before
+-----------------------
+
+----- tests\phase4_test.py -----
+import os
+from dotenv import load_dotenv
+
+from llm.llm_client import LLMClient
+from llm.lecture_generator import LectureGenerator
+from llm.practice_generator import PracticeGenerator
+from llm.summary_generator import SummaryGenerator
+
+
+# =====================
+# Environment setup
+# =====================
+
+load_dotenv(override=True)
+
+api_key = os.getenv("GROQ_API_KEY")
+assert api_key, "GROQ_API_KEY not found in environment"
+
+
+# =====================
+# LLM client (rate-limited)
+# =====================
+
+llm = LLMClient(
+    api_key=api_key,
+    model="llama-3.1-8b-instant",
+    temperature=0.3,
+    min_interval_sec=1.0,   # 👈 enforced sleep between calls
+)
+
+
+# =====================
+# Phase 4: Lecture proposal
+# =====================
+
+lecture_gen = LectureGenerator(llm)
+
+print("\n=== GENERATING LECTURE ===\n")
+lecture = lecture_gen.generate(topic="Arrays")
+
+print(lecture)
+
+
+# =====================
+# Phase 4: Practice proposal
+# =====================
+
+practice_gen = PracticeGenerator(llm)
+
+print("\n=== GENERATING PRACTICE SET ===\n")
+practice = practice_gen.generate(topic="Arrays")
+
+for p in practice:
+    print("-", p)
+
+
+# =====================
+# Phase 4: Summary proposal
+# =====================
+
+summary_gen = SummaryGenerator(llm)
+
+print("\n=== GENERATING SUMMARY ===\n")
+summary = summary_gen.generate(
+    drafts=[
+        "I kept getting index out of bounds errors.",
+        "Finally understood how array indexing works.",
+        "Need more practice with edge cases.",
+    ]
+)
+
+print(summary)
+
+
+# =====================
+# Explicit non-actions (by design)
+# =====================
+
+# ❌ No StateManager calls
+# ❌ No file writes
+# ❌ No approvals
+# ❌ No LangGraph
+# ❌ No control flow
+
+print("\n=== DONE (Phase 4 proposals only) ===\n")
+-----------------------
+
+----- tests\phase5_test.py -----
+"""
+Phase 5 — Manual CLI Test Harness (UPDATED)
+
+Purpose:
+- Test human-in-the-loop flow with real keyboard input
+- Enforce completion constraints
+- Add attempts before allowing completion
+- No LangGraph
+- No filesystem writes
+- No persistence
+- No LLM calls (proposals are seeded manually)
+"""
+
+from core.state import StateDB, Attempt
+from core.state_manager import StateManager
+from cli.cli import run_cli
+
+
+def seed_state(manager: StateManager):
+    """
+    Manually seed proposals in a LEGAL order.
+    """
+
+    print("\n[SEED] Selecting topic: arrays")
+    manager.select_topic("arrays")
+
+    print("[SEED] Injecting proposed lecture")
+    manager.set_proposed_lecture(
+        "This is a TEST lecture on arrays.\n"
+        "- What arrays are\n"
+        "- Indexing basics\n"
+        "- Common mistakes"
+    )
+
+    print("[SEED] Auto-approving lecture (test only)")
+    manager.approve_lecture()
+
+    print("[SEED] Injecting proposed practice set")
+    manager.set_proposed_practice(
+        [
+            "Reverse an array",
+            "Find maximum element",
+            "Check if array is sorted",
+        ]
+    )
+
+    print("[SEED] Auto-approving practice (test only)")
+    manager.approve_practice()
+
+    print("[SEED] Injecting at least ONE attempt (required for completion)")
+    topic = manager.get_current_topic()
+    topic.attempts.append(
+        Attempt(
+            problem_id="Reverse an array",
+            code="def reverse(arr): return arr[::-1]",
+            notes="Test attempt"
+        )
+    )
+
+
+def main():
+    print("\n" + "=" * 70)
+    print("PHASE 5 — MANUAL CLI TEST")
+    print("=" * 70)
+
+    # fresh state
+    state = StateDB()
+    manager = StateManager(state)
+
+    # start at topic chooser
+    manager.state.phase = "choose_topic"
+
+    # seed legal data
+    seed_state(manager)
+
+    # hand control to human
+    print("\n[ENTERING CLI — YOUR INPUT CONTROLS EVERYTHING]\n")
+    run_cli(manager)
+
+    # final snapshot
+    print("\n" + "=" * 70)
+    print("FINAL STATE SNAPSHOT")
+    print("=" * 70)
+    print(manager.state.model_dump())
+
+
+if __name__ == "__main__":
+    main()
+-----------------------
+

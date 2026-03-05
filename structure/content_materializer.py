@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Set
 
-from semantic_resolver import ResolvedIntent
+from structure.semantic_resolver import ResolvedIntent
 
 
 # =====================
@@ -36,11 +36,12 @@ class ContentMaterializer:
     - performs filesystem writes
     - enforces approval gates
     - enforces overwrite rules
+    - prevents path traversal outside project_root
     - NEVER interprets metadata
     """
 
     def __init__(self, *, project_root: Path):
-        self.project_root = project_root
+        self.project_root = project_root.resolve()
 
     # ---------------------
     # Public API
@@ -58,19 +59,12 @@ class ContentMaterializer:
     ) -> Path:
         """
         Execute a single materialization action.
-
-        Parameters:
-        - intent: ResolvedIntent (from Phase 3C)
-        - relative_path: path relative to project root
-        - content: text to write
-        - granted_approvals: approvals provided by system / human layer
-        - action: "generate" | "save" | "append"
         """
 
         self._check_action_allowed(intent, action)
         self._check_approvals(intent, granted_approvals)
 
-        target_path = self.project_root / relative_path
+        target_path = self._resolve_safe_path(relative_path)
 
         if action in {"generate", "save"}:
             self._write_file(
@@ -87,6 +81,23 @@ class ContentMaterializer:
 
         else:
             raise ActionNotAllowedError(f"Unknown action: {action}")
+
+        return target_path
+
+    # ---------------------
+    # Path Safety
+    # ---------------------
+
+    def _resolve_safe_path(self, relative_path: Path) -> Path:
+        """
+        Resolve path and ensure it does not escape project_root.
+        """
+        target_path = (self.project_root / relative_path).resolve()
+
+        if not str(target_path).startswith(str(self.project_root)):
+            raise MaterializationError(
+                f"Path escape detected: {relative_path}"
+            )
 
         return target_path
 

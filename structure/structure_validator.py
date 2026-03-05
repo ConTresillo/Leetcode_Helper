@@ -1,5 +1,5 @@
 from typing import Set
-from structure import StructureTree, StructureNode
+from structure.structure import StructureTree
 
 
 class StructureValidationError(Exception):

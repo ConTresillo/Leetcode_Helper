@@ -1,5 +1,5 @@
 from pathlib import Path
-from structure import StructureTree, StructureNode
+from structure.structure import StructureTree, StructureNode
 
 
 class MaterializationError(Exception):

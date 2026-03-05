@@ -1,0 +1,50 @@
+{
+  "current_topic": null,
+  "topic_order": [
+    "queues"
+  ],
+  "phase": "completed",
+  "topics": {
+    "queues": {
+      "topic_id": "queues",
+      "status": "completed",
+      "lecture": {
+        "content": "**Lecture: Queues**\n\n**Introduction**\n\nIn computer science and mathematics, a queue is a fundamental data structure that follows the First-In-First-Out (FIFO) principle. It is a linear data structure that allows elements to be added and removed in a specific order. In this lecture, we will explore the concept of queues, their types, operations, and applications.\n\n**Definition of a Queue**\n\nA queue is a collection of elements that are ordered in a sequence, where each element is added to the end of the queue and removed from the front of the queue. The first element added to the queue is the first one to be removed, and this is known as the FIFO principle.\n\n**Types of Queues**\n\nThere are two main types of queues:\n\n1. **Single-Ended Queue**: This type of queue allows elements to be added and removed from only one end, which is the front of the queue.\n2. **Double-Ended Queue**: This type of queue allows elements to be added and removed from both ends, the front and the rear of the queue.\n\n**Operations on a Queue**\n\nThe following operations can be performed on a queue:\n\n1. **Enqueue**: Adding an element to the end of the queue.\n2. **Dequeue**: Removing an element from the front of the queue.\n3. **Peek**: Viewing the element at the front of the queue without removing it.\n4. **IsEmpty**: Checking if the queue is empty.\n5. **Size**: Getting the number of elements in the queue.\n\n**Queue Operations Example**\n\nSuppose we have a queue of integers: `[1, 2, 3, 4, 5]`. We can perform the following operations:\n\n- Enqueue(6): `[1, 2, 3, 4, 5, 6]`\n- Dequeue(): `[2, 3, 4, 5, 6]`\n- Peek(): `1` (the element at the front of the queue)\n- IsEmpty(): `False` (the queue is not empty)\n- Size(): `5` (the number of elements in the queue)\n\n**Applications of Queues**\n\nQueues have numerous applications in computer science and real-world scenarios:\n\n1. **Job Scheduling**: Queues are used to schedule jobs in a computer system, where each job is added to the queue and executed in the order it was received.\n2. **Network Protocols**: Queues are used in network protocols to manage data packets and ensure that they are delivered in the correct order.\n3. **Banking Systems**: Queues are used in banking systems to manage customer transactions and ensure that they are processed in the correct order.\n\n**Conclusion**\n\nIn conclusion, queues are a fundamental data structure that follows the FIFO principle. They have two main types: single-ended and double-ended queues. Queues support various operations, including enqueue, dequeue, peek, is-empty, and size. Queues have numerous applications in computer science and real-world scenarios, including job scheduling, network protocols, and banking systems.",
+        "approved_at": "2026-02-12 09:56:04.392033"
+      },
+      "proposed_lecture": null,
+      "practice_set": {
+        "problems": [
+          "\u2022 Implementing a queue using a linked list",
+          "\u2022 Queue operations (enqueue, dequeue, peek, isEmpty)",
+          "\u2022 Queue with priority elements",
+          "\u2022 Implementing a stack using a queue",
+          "\u2022 Designing a job scheduler using a queue",
+          "\u2022 Implementing a queue using an array",
+          "\u2022 Queue with bounded capacity",
+          "\u2022 Implementing a queue with multiple producers and consumers",
+          "\u2022 Queue with timeout functionality",
+          "\u2022 Implementing a circular queue"
+        ],
+        "approved_at": "2026-02-12 09:56:54.431942"
+      },
+      "proposed_practice": null,
+      "attempts": [
+        {
+          "problem_id": "fur",
+          "code": "fxyhjdxj",
+          "notes": null,
+          "created_at": "2026-02-12 09:57:59.493495"
+        }
+      ]
+    }
+  },
+  "completed_topics": [
+    {
+      "topic_id": "queues",
+      "completed_at": "2026-02-12 09:58:11.048140"
+    }
+  ],
+  "created_at": "2026-02-12 09:55:24.236780",
+  "last_updated": "2026-02-12 09:58:11.048140"
+}

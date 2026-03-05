@@ -1,7 +1,7 @@
 from typing import Literal, Set
 from pydantic import BaseModel
 
-from structure import StructureNode
+from structure.structure import StructureNode
 
 # =====================
 # Types
